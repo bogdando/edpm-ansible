@@ -5,9 +5,33 @@ edpm_accel_drivers:
   download:
     delay: "{{ edpm_download_delay | default(60) }}"
     retries: "{{ edpm_download_retries | default(5) }}"
+  bootc:
+    enabled: true
+    strict: true
+    driver_supply: container-injected
+    expected_kernel: ""
+    expected_driver_version: ""
+    expected_image: ""
+    require_signed_module: true
+    require_initramfs_payload: false
+    report_path: /var/lib/openstack/accel-drivers/bootc-report.json
+    injector:
+      image: ""
+      module: nvidia
+      module_root: /
+      unit_name: accel_driver
+      provides_userspace: true
+      expected_vermagic: ""
+      command: ""
+      volumes: []
+      before:
+        - edpm_libvirt.target
+        - edpm_nova_compute.service
+      healthcheck: ""
   vendors:
     nvidia_gpu:
       enabled: false
+      module: nvidia
       denylist_modules:
         - nouveau
       repo:
@@ -24,6 +48,7 @@ edpm_accel_drivers:
         disable_gpg_check: false
     amd_gpu:
       enabled: false
+      module: amdgpu
       denylist_modules:
         - amdgpu
       repo:

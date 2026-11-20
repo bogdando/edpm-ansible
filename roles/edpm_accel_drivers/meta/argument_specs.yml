@@ -5,6 +5,8 @@ argument_specs:
     description: |
       Installs and configures GPU accelerator drivers on RHEL systems.
       Supports installation of NVIDIA and AMD GPU drivers from repositories or custom URLs.
+      On bootc, validates prebuilt drivers and deploys supplied driver images with EDPM Quadlet services.
+      Driver images use their native entrypoint and do not require Kolla configuration.
       Uses a plugin-style architecture where new GPU vendors can be added via configuration.
     options:
       edpm_accel_drivers:
@@ -31,6 +33,93 @@ argument_specs:
                 type: int
                 default: 5
                 description: The number of retries for failed download tasks
+          bootc:
+            type: dict
+            description: Image-supplied drivers; an injector image also selects this path on mutable hosts.
+            options:
+              enabled:
+                type: bool
+                default: true
+                description: Enable image-supplied driver validation and service deployment.
+              strict:
+                type: bool
+                default: true
+                description: Require an immutable driver image reference or local image ID; false permits development tags.
+              driver_supply:
+                type: str
+                default: container-injected
+                choices: [container-injected, image, none]
+                description: Container drivers are preferred; image validates baked drivers; none requires disabled vendors.
+              expected_kernel:
+                type: str
+                default: ""
+                description: Expected running kernel release; kernel_pin is rejected in image-supplied mode.
+              expected_driver_version:
+                type: str
+                default: ""
+                description: Expected modinfo version; empty accepts the version supplied by the selected artifact.
+              expected_image:
+                type: str
+                default: ""
+                description: Expected booted OS image reference, optionally pinned by digest; empty records identity only.
+              require_signed_module:
+                type: bool
+                default: true
+                description: Require nonempty modinfo sig_key metadata; this does not verify signing-key trust.
+              require_initramfs_payload:
+                type: bool
+                default: false
+                description: Require baked driver payloads in the initramfs; incompatible with container-injected supply.
+              report_path:
+                type: str
+                default: /var/lib/openstack/accel-drivers/bootc-report.json
+                description: Path for the artifact validation report, without a hardware or support certification claim.
+              injector:
+                type: dict
+                description: Native driver container service managed through edpm_container_standalone.
+                options:
+                  image:
+                    type: str
+                    default: ""
+                    description: Supplied image reference pinned with @sha256 or a local sha256 image ID. No default vendor image.
+                  module:
+                    type: str
+                    default: nvidia
+                    description: Prebuilt kernel module supplied by the image; must match the single enabled vendor's module.
+                  module_root:
+                    type: str
+                    default: /
+                    description: Module tree base passed to modinfo -b inside the image, for example /opt for a KMM-style image.
+                  unit_name:
+                    type: str
+                    default: accel_driver
+                    description: Container name; EDPM prefixes the generated systemd service with edpm_.
+                  provides_userspace:
+                    type: bool
+                    default: true
+                    description: Run MIG/SR-IOV tools using podman exec; false uses preinstalled host tools.
+                  expected_vermagic:
+                    type: str
+                    default: ""
+                    description: Optional declared vermagic; its first token and the actual module vermagic must match uname -r.
+                  command:
+                    type: str
+                    default: ""
+                    description: Optional container command arguments; empty preserves the image's native entrypoint and command.
+                  volumes:
+                    type: list
+                    elements: str
+                    default: []
+                    description: Optional absolute source:destination:ro mounts. Host module trees must not mask the image's tree.
+                  before:
+                    type: list
+                    elements: str
+                    default: [edpm_libvirt.target, edpm_nova_compute.service]
+                    description: Consumer units ordered after driver health readiness during boot.
+                  healthcheck:
+                    type: str
+                    default: ""
+                    description: Optional shell healthcheck; default checks the loaded module and its version. Must prove driver readiness.
           vendors:
             type: dict
             description: |
@@ -42,6 +131,10 @@ argument_specs:
                 type: dict
                 description: NVIDIA GPU driver configuration
                 options:
+                  module:
+                    type: str
+                    default: nvidia
+                    description: Kernel module family to validate in image-supplied mode.
                   enabled:
                     type: bool
                     default: false
@@ -108,6 +201,10 @@ argument_specs:
                 type: dict
                 description: AMD GPU driver configuration
                 options:
+                  module:
+                    type: str
+                    default: amdgpu
+                    description: Kernel module family to validate in image-supplied mode.
                   enabled:
                     type: bool
                     default: false

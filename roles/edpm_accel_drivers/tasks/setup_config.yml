@@ -15,3 +15,17 @@
       {{ _edpm_accel_drivers_config.vendors | dict2items |
          selectattr('value.enabled', 'equalto', true) |
          map(attribute='key') | list }}
+
+- name: Select driver supply and reset validation results
+  ansible.builtin.set_fact:
+    _edpm_accel_drivers_bootc: >-
+      {{ (ansible_local | default({})).bootc | default(false) | bool }}
+    _edpm_accel_drivers_supply: >-
+      {{ _edpm_accel_drivers_config.bootc.driver_supply
+         if (ansible_local | default({})).bootc | default(false) | bool
+         else ('container-injected'
+               if _edpm_accel_drivers_config.bootc.injector.image | length > 0
+               else 'package') }}
+    _edpm_accel_drivers_role_path: "{{ role_path }}"
+    _edpm_accel_drivers_validation: {}
+    _edpm_accel_drivers_runtime_prefix: ""

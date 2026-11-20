@@ -1,0 +1,19 @@
+---
+accel_test_root: /var/tmp/edpm-accel-driver-molecule
+accel_test_name: accel_driver_molecule
+accel_test_config:
+  vendors:
+    nvidia_gpu:
+      enabled: true
+  bootc:
+    expected_driver_version: '1.0'
+    report_path: "{{ accel_test_root }}/report.json"
+    injector:
+      image: "{{ accel_test_images.initial }}"
+      unit_name: "{{ accel_test_name }}"
+      module_root: /opt
+      healthcheck: test -s /run/edpm-driver-ready
+      before:
+        - edpm_accel_test_consumer.service
+edpm_container_state_file: "{{ accel_test_root }}/deployed_services.yaml"
+edpm_container_standalone_quadlet_staging_dir: "{{ accel_test_root }}/quadlet-rendered"

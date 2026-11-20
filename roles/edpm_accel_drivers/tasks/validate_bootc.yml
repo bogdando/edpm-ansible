@@ -1,0 +1,132 @@
+---
+- name: Validate the selected accelerator supply
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_config.bootc.enabled | bool
+      - _edpm_accel_drivers_supply in ['container-injected', 'image', 'none']
+      - _edpm_accel_drivers_supply != 'none'
+    fail_msg: >-
+      Enabled accelerator vendors require bootc.enabled and a driver_supply
+      of container-injected or image. Disable vendors for driver_supply=none.
+
+- name: Reject runtime driver installers on immutable hosts
+  ansible.builtin.assert:
+    that:
+      - item.value.repo.url | default('') | length == 0
+      - item.value.custom_url.url | default('') | length == 0
+      - "'dkms' not in (item.value.repo.module_stream | default('') | lower)"
+      - "'dkms' not in (item.value.repo.package_name | default('') | lower)"
+    fail_msg: >-
+      {{ item.key }} specifies a runtime package installer or DKMS build.
+      Image mode cannot host runtime module builds. Supply prebuilt modules
+      in the driver container or the OS image and remove repo/custom_url.
+  loop: "{{ _edpm_accel_drivers_config.vendors | dict2items }}"
+  when:
+    - _edpm_accel_drivers_bootc | bool
+    - item.key in _edpm_accel_drivers_enabled_vendors
+
+- name: Identify the running kernel
+  ansible.builtin.command: uname -r
+  register: _edpm_accel_drivers_uname
+  changed_when: false
+  check_mode: false
+
+- name: Validate the expected kernel
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_uname.stdout is match('^[a-zA-Z0-9._+-]+$')
+      - >-
+        _edpm_accel_drivers_config.bootc.expected_kernel | length == 0 or
+        _edpm_accel_drivers_config.bootc.expected_kernel ==
+        _edpm_accel_drivers_uname.stdout
+    fail_msg: >-
+      Expected kernel {{ _edpm_accel_drivers_config.bootc.expected_kernel }};
+      running {{ _edpm_accel_drivers_uname.stdout }}. Boot the matching OS
+      image before deploying its driver container.
+
+- name: Read bootc deployment identity
+  ansible.builtin.command: bootc status --json
+  register: _edpm_accel_drivers_bootc_status
+  changed_when: false
+  check_mode: false
+  when: _edpm_accel_drivers_bootc | bool
+
+- name: Decode bootc deployment identity
+  ansible.builtin.set_fact:
+    _edpm_accel_drivers_status: >-
+      {{ (_edpm_accel_drivers_bootc_status.stdout | from_json).status }}
+  when: _edpm_accel_drivers_bootc | bool
+
+- name: Require a booted image before validating its drivers
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_status.booted.image is mapping
+      - _edpm_accel_drivers_status.staged | default(none) is none
+      - >-
+        _edpm_accel_drivers_config.bootc.expected_image | length == 0 or
+        _edpm_accel_drivers_config.bootc.expected_image in
+        [_edpm_accel_drivers_status.booted.image.image.image,
+         _edpm_accel_drivers_status.booted.image.image.image.split('@')[0]
+         ~ '@' ~ _edpm_accel_drivers_status.booted.image.imageDigest,
+         (_edpm_accel_drivers_status.booted.image.image.image.split('@')[0] |
+          regex_replace(':[^/:]+$', '')) ~ '@' ~
+         _edpm_accel_drivers_status.booted.image.imageDigest]
+    fail_msg: >-
+      Expected bootc image {{ _edpm_accel_drivers_config.bootc.expected_image }};
+      observed {{ _edpm_accel_drivers_status.booted | default({}) }}.
+      Reboot any staged deployment before running accel-drivers: running
+      module metadata cannot validate the staged kernel.
+  when: _edpm_accel_drivers_bootc | bool
+
+- name: Detect runtime module build managers
+  ansible.builtin.command:
+    argv: [rpm, -q, --qf, '%{NAME}\n', dkms, akmods]
+  register: _edpm_accel_drivers_build_managers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Enforce the RHOSO prebuilt driver policy
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_build_managers.rc in [0, 1]
+      - "'dkms' not in _edpm_accel_drivers_build_managers.stdout_lines"
+      - "'akmods' not in _edpm_accel_drivers_build_managers.stdout_lines"
+    fail_msg: >-
+      RHOSO requires prebuilt drivers rather than DKMS/akmods-managed
+      drivers. Remove runtime module build managers from the OS image.
+
+- name: Read the host module loading policy
+  ansible.builtin.command: modprobe --showconfig
+  register: _edpm_accel_drivers_modprobe_config
+  changed_when: false
+  check_mode: false
+
+- name: Validate enabled vendor module names
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_config.vendors[item].module | default('') is match('^[a-zA-Z0-9_]+$')
+    fail_msg: Declare the kernel module family for each enabled vendor.
+  loop: "{{ _edpm_accel_drivers_enabled_vendors }}"
+
+- name: Require NVIDIA's conflicting driver to be disabled in the image
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_modprobe_config.stdout is search('(?m)^blacklist[ \t]+nouveau[ \t]*$')
+    fail_msg: >-
+      Bake a nouveau blacklist into the OS image and its initramfs.
+      Configure any required kernel arguments through edpm_kernel.
+  when: "'nvidia_gpu' in _edpm_accel_drivers_enabled_vendors"
+
+- name: Require accelerator modules to remain loadable
+  ansible.builtin.assert:
+    that:
+      - >-
+        not _edpm_accel_drivers_modprobe_config.stdout is
+        search('(?m)^(blacklist|install)[ \t]+' ~
+               _edpm_accel_drivers_config.vendors[item].module ~ '(?:[ \t]|$)')
+    fail_msg: >-
+      The image blocks {{ _edpm_accel_drivers_config.vendors[item].module }}
+      with a blacklist or install override. Remove the conflicting policy
+      at image build time; GPU binding belongs to the consumer.
+  loop: "{{ _edpm_accel_drivers_enabled_vendors }}"

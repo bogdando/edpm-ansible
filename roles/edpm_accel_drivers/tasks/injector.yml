@@ -1,0 +1,185 @@
+---
+- name: Validate the driver container declaration
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_enabled_vendors | length == 1
+      - _edpm_accel_drivers_config.bootc.injector.image | length > 0
+      - _edpm_accel_drivers_config.bootc.injector.image is match('^[a-zA-Z0-9_./:@+-]+$')
+      - _edpm_accel_drivers_config.bootc.injector.unit_name is match('^[a-zA-Z0-9][a-zA-Z0-9_-]*$')
+      - not _edpm_accel_drivers_config.bootc.injector.unit_name.startswith('edpm_')
+      - _edpm_accel_drivers_config.bootc.injector.module is match('^[a-zA-Z0-9_]+$')
+      - >-
+        _edpm_accel_drivers_config.bootc.injector.module ==
+        _edpm_accel_drivers_config.vendors[
+          _edpm_accel_drivers_enabled_vendors | first].module
+      - _edpm_accel_drivers_config.bootc.injector.module_root is match('^/[a-zA-Z0-9_./+-]*$')
+      - "'..' not in _edpm_accel_drivers_config.bootc.injector.module_root.split('/')"
+      - not _edpm_accel_drivers_config.bootc.require_initramfs_payload | bool
+      - >-
+        _edpm_accel_drivers_config.bootc.injector.expected_vermagic | length == 0 or
+        (_edpm_accel_drivers_config.bootc.injector.expected_vermagic.split() | first | default('')) ==
+        _edpm_accel_drivers_uname.stdout
+      - >-
+        not _edpm_accel_drivers_config.bootc.strict | bool or
+        _edpm_accel_drivers_config.bootc.injector.image is
+        match('^([^ ]+@)?sha256:[a-f0-9]{64}$')
+    fail_msg: >-
+      Configure one vendor and bootc.injector.image (ref@sha256:digest or a
+      local sha256 image ID), a matching module, and expected_vermagic for
+      {{ _edpm_accel_drivers_uname.stdout }}. Container-supplied modules
+      cannot be required in the host initramfs. unit_name excludes the
+      edpm_ prefix automatically added to the service name.
+
+- name: Require single-line Quadlet settings
+  ansible.builtin.assert:
+    that:
+      - "'\n' not in item"
+      - "'\r' not in item"
+      - "'%' not in item"
+  loop: >-
+    {{ [_edpm_accel_drivers_config.bootc.injector.command,
+        _edpm_accel_drivers_config.bootc.injector.healthcheck] +
+       _edpm_accel_drivers_config.bootc.injector.volumes }}
+
+- name: Validate consumer unit names
+  ansible.builtin.assert:
+    that:
+      - item is match('^[a-zA-Z0-9_@.-]+[.](service|target)$')
+      - item != 'edpm_' ~ _edpm_accel_drivers_config.bootc.injector.unit_name ~ '.service'
+  loop: "{{ _edpm_accel_drivers_config.bootc.injector.before }}"
+
+- name: Require read-only explicit bind mounts
+  vars:
+    _edpm_accel_drivers_container_modules: >-
+      {{ _edpm_accel_drivers_config.bootc.injector.module_root.rstrip('/') ~ '/lib/modules' }}
+  ansible.builtin.assert:
+    that:
+      - item is match('^/[^:]+:/[^:]+:ro$')
+      - item.split(':')[1] not in ['/', '/usr', '/usr/lib', '/lib', '/usr/lib/modules', '/lib/modules']
+      - not item.split(':')[1].startswith('/usr/lib/modules/')
+      - not item.split(':')[1].startswith('/lib/modules/')
+      - "'..' not in item.split(':')[1].split('/')"
+      - item.split(':')[1] != _edpm_accel_drivers_container_modules
+      - not item.split(':')[1].startswith(_edpm_accel_drivers_container_modules ~ '/')
+      - not _edpm_accel_drivers_container_modules.startswith(item.split(':')[1].rstrip('/') ~ '/')
+    fail_msg: Driver containers load their own modules; host mounts must be read-only.
+  loop: "{{ _edpm_accel_drivers_config.bootc.injector.volumes }}"
+
+- name: Check for competing host module payloads
+  ansible.builtin.find:
+    paths: /usr/lib/modules
+    patterns: "{{ _edpm_accel_drivers_config.bootc.injector.module }}*.ko*"
+    recurse: true
+    file_type: any
+  register: _edpm_accel_drivers_host_modules
+
+- name: Read existing EDPM driver service ownership
+  become: true
+  ansible.builtin.slurp:
+    src: "{{ edpm_container_state_file | default('/var/lib/edpm-config/deployed_services.yaml') }}"
+  register: _edpm_accel_drivers_previous_services
+  failed_when: false
+
+- name: Require retirement of an old injector before renaming it
+  vars:
+    _edpm_accel_drivers_previous_state: >-
+      {{ (_edpm_accel_drivers_previous_services.content | default('') |
+          b64decode | from_yaml) | default({'services': {}}, true) }}
+  ansible.builtin.assert:
+    that:
+      - >-
+        _edpm_accel_drivers_previous_state.services.get('accel-drivers', {}).get('containers', []) |
+        difference([_edpm_accel_drivers_config.bootc.injector.unit_name]) | length == 0
+    fail_msg: >-
+      An existing driver service has a different container name. Drain workloads
+      and retire its Quadlet and EDPM service-state entry before renaming the
+      injector. Two simultaneous driver loaders are unsafe.
+
+- name: Require an OS without a competing driver
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_host_modules.matched == 0
+    fail_msg: >-
+      Driver supplied outside the OS image, but the image carries one too:
+      {{ _edpm_accel_drivers_host_modules.files | map(attribute='path') | list }}.
+      Remove the competing driver at image build time.
+
+- name: Validate bootc initramfs cleanliness
+  ansible.builtin.include_tasks: validate_initramfs.yml
+  vars:
+    _edpm_accel_drivers_module: "{{ _edpm_accel_drivers_config.bootc.injector.module }}"
+  when: _edpm_accel_drivers_bootc | bool
+
+- name: Check whether the driver image is cached
+  become: true
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ _edpm_accel_drivers_config.bootc.injector.image }}"]
+  register: _edpm_accel_drivers_cached_image
+  changed_when: false
+  failed_when: _edpm_accel_drivers_cached_image.rc not in [0, 1]
+  check_mode: false
+
+- name: Require a cached image for check mode inspection
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_cached_image.rc == 0
+    fail_msg: Cache the driver image with Podman before running check mode.
+  when: ansible_check_mode
+
+- name: Pull the provided driver image
+  become: true
+  ansible.builtin.command:
+    argv: [podman, pull, "{{ _edpm_accel_drivers_config.bootc.injector.image }}"]
+  when: _edpm_accel_drivers_cached_image.rc == 1
+  changed_when: true
+
+- name: Inspect the resolved driver image
+  become: true
+  ansible.builtin.command:
+    argv: [podman, image, inspect, "{{ _edpm_accel_drivers_config.bootc.injector.image }}"]
+  register: _edpm_accel_drivers_image_inspect
+  changed_when: false
+  check_mode: false
+
+- name: Pin the deployed container to the inspected image ID
+  ansible.builtin.set_fact:
+    _edpm_accel_drivers_image: "{{ (_edpm_accel_drivers_image_inspect.stdout | from_json) | first }}"
+
+- name: Require an immutable resolved image identity
+  ansible.builtin.assert:
+    that:
+      - _edpm_accel_drivers_image.Id is match('^(sha256:)?[a-f0-9]{64}$')
+
+- name: Validate prebuilt modules inside the driver image
+  ansible.builtin.include_tasks: validate_module.yml
+  vars:
+    _edpm_accel_drivers_module: "{{ _edpm_accel_drivers_config.bootc.injector.module }}"
+    _edpm_accel_drivers_module_root: "{{ _edpm_accel_drivers_config.bootc.injector.module_root }}"
+    _edpm_accel_drivers_modinfo_command:
+      - podman
+      - run
+      - --rm
+      - --network=none
+      - --read-only
+      - --cap-drop=all
+      - --security-opt=no-new-privileges
+      - --entrypoint=modinfo
+      - "{{ _edpm_accel_drivers_image.Id }}"
+
+- name: Deploy the driver enablement service through EDPM
+  ansible.builtin.include_role:
+    name: osp.edpm.edpm_container_standalone
+  vars:
+    edpm_container_standalone_use_quadlet: true
+    edpm_container_standalone_service: "{{ _edpm_accel_drivers_config.bootc.injector.unit_name }}"
+    edpm_service_name: accel-drivers
+    edpm_container_state_append: false
+    edpm_container_standalone_quadlet_defs: >-
+      {{ {_edpm_accel_drivers_config.bootc.injector.unit_name:
+          _edpm_accel_drivers_role_path ~ '/templates/quadlet/accel_driver.container.j2'} }}
+
+- name: Select container-provided NVIDIA tools
+  ansible.builtin.set_fact:
+    _edpm_accel_drivers_runtime_prefix: >-
+      /usr/bin/podman exec {{ _edpm_accel_drivers_config.bootc.injector.unit_name }}
+  when: _edpm_accel_drivers_config.bootc.injector.provides_userspace | bool

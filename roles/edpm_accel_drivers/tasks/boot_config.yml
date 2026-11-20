@@ -1,20 +1,12 @@
 ---
 
-- name: Check if grub2-mkconfig has --update-bls-cmdline option
-  ansible.builtin.shell:
-    cmd: grub2-mkconfig --help | grep '\-\-update-bls-cmdline'
-  ignore_errors: true
-  register: _edpm_accel_drivers_check_update_bls_cmdline
-  changed_when: false
+- name: Require a mutable host before rebuilding initramfs
+  ansible.builtin.assert:
+    that:
+      - not (ansible_local | default({})).bootc | default(false) | bool
+    fail_msg: Rebuild the bootc image to change its initramfs.
 
 - name: Regenerate initramfs
   become: true
-  ansible.builtin.command: "{{ item }}"
-  loop:
-    - 'dracut --force'
-    - >-
-      grub2-mkconfig -o /boot/grub2/grub.cfg
-      {{ '--update-bls-cmdline'
-      if _edpm_accel_drivers_check_update_bls_cmdline.rc == 0
-      else '' }}
+  ansible.builtin.command: dracut --force
   changed_when: true
